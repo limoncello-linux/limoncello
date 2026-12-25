@@ -1,0 +1,35 @@
+From ea3b02dd6570c501e49e9505d06f002180752bc7 Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:00 +0800
+Subject: [PATCH 06/29] phy: qcom-qmp-combo: stay in USB3-only mode until the
+ DP pin assignment is known
+
+When DP alt mode is entered there is no pin assignment yet and no DP
+lane is in use. Stay in USB3-only mode until the pin assignment arrives,
+then switch once to USB3+DP.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 773a8fa79937..fd4a470b7ac1 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4922,7 +4922,14 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	else
+ 		svid = 0;
+ 
+-	if (svid == USB_TYPEC_DP_SID) {
++	if (svid == USB_TYPEC_DP_SID && state->mode < TYPEC_STATE_MODAL) {
++		/*
++		 * DP alt mode entered but no pin assignment yet: no DP lanes
++		 * are in use. Starting the USB3+DP configuration here only to
++		 * switch again a few ms later makes the USB PHY time out.
++		 */
++		new_mode = QMPPHY_MODE_USB3_ONLY;
++	} else if (svid == USB_TYPEC_DP_SID) {
+ 		switch (state->mode) {
+ 		/* DP Only */
+ 		case TYPEC_DP_STATE_C:

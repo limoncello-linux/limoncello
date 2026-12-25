@@ -1,0 +1,30 @@
+From edca212ae7c7bc1d4b316acbda1e2c0aa2e781fe Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:41:59 +0800
+Subject: [PATCH 01/29] usb: typec: mux: fsa4480: explain why USB 2.0 stays on
+ in 4-lane DP modes
+
+Pin assignments C and E give all four SuperSpeed lanes to DisplayPort,
+but D+/D- still carry USB 2.0, for example to the USB hub of a monitor.
+Say so in the switch configuration.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/usb/typec/mux/fsa4480.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+index e05ab3c10c81..290448783762 100644
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -93,6 +93,10 @@ static int fsa4480_set(struct fsa4480 *fsa)
+ 		sel = FSA4480_SEL_USB;
+ 	} else if (fsa->svid) {
+ 		switch (fsa->mode) {
++		/*
++		 * Pin assignments C/E give all four SuperSpeed lanes to DP,
++		 * but USB 2.0 on D+/D- is still in use (e.g. a monitor hub).
++		 */
+ 		case TYPEC_DP_STATE_C:
+ 		case TYPEC_DP_STATE_D:
+ 		case TYPEC_DP_STATE_E:

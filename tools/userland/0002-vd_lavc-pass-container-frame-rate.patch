@@ -1,0 +1,23 @@
+Description: vd_lavc: pass the container frame rate to the decoder
+ Set AVCodecContext.framerate from the demuxer fps, as the ffmpeg CLI does.
+ The V4L2 M2M decoders forward it to the driver, which bases its clock and
+ load decisions on it.
+Author: delims <delims@qq.com>
+Forwarded: not-needed
+
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -833,6 +833,13 @@
+         goto error;
+     }
+ 
++    // Pass the container frame rate on (after the codec headers, which
++    // would reset it), as the ffmpeg CLI does. Some decoders
++    // use it: V4L2 M2M forwards it to the driver (VIDIOC_S_PARM), which bases
++    // its clock and load decisions on it.
++    if (c->fps > 0)
++        avctx->framerate = av_d2q(c->fps, 1000000);
++
+     /* open it */
+     if (avcodec_open2(avctx, lavc_codec, NULL) < 0)
+         goto error;

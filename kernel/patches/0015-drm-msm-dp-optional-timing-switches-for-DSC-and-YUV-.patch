@@ -1,0 +1,296 @@
+From 14351c8cabec830b1d9ea5b0d5b45220fdfac0fb Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:04 +0800
+Subject: [PATCH 15/29] drm/msm/dp: optional timing switches for DSC and YUV
+ 4:2:0
+
+All off by default:
+- msm.dp_dsc_halfclk, msm.dpu_dp_dsc_halfclk, msm.dp_dsc_halfclk_dto:
+  halve the DP stream clock with DSC.
+- msm.dp_dsc_htrim: remove wide bus clocks per line from the INTF active
+  region and scale the stream clock.
+- msm.dp_force_420_khz, msm.dp_420_widebus: send modes above a pixel
+  clock as YUV 4:2:0.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   |  4 +-
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  | 22 +++++++++
+ drivers/gpu/drm/msm/dp/dp_ctrl.c              | 45 ++++++++++++++++++-
+ drivers/gpu/drm/msm/dp/dp_display.c           | 33 +++++++++++---
+ drivers/gpu/drm/msm/dp/dp_panel.c             |  3 +-
+ drivers/gpu/drm/msm/msm_drv.h                 |  8 ++++
+ 6 files changed, 106 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index d3dbfa32dafc..3b3e356d2323 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -241,7 +241,7 @@ u32 dpu_encoder_get_drm_fmt(struct dpu_encoder_phys *phys_enc)
+ 	info = &dpu_enc->connector->display_info;
+ 	mode = &phys_enc->cached_mode;
+ 
+-	if (drm_mode_is_420_only(info, mode))
++	if (msm_dp_mode_is_420(info, mode))
+ 		return DRM_FORMAT_YUV420;
+ 
+ 	return DRM_FORMAT_RGB888;
+@@ -723,7 +723,7 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
+ 		if (fb && MSM_FORMAT_IS_YUV(msm_framebuffer_format(fb)))
+ 			topology->num_cdm++;
+ 	} else if (disp_info->intf_type == INTF_DP) {
+-		if (drm_mode_is_420_only(&connector->display_info, adj_mode))
++		if (msm_dp_mode_is_420(&connector->display_info, adj_mode))
+ 			topology->num_cdm++;
+ 	}
+ }
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index e98f1ff38949..f382773df448 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
++#include <linux/moduleparam.h>
+ #include "dpu_encoder_phys.h"
+ #include "dpu_hw_interrupts.h"
+ #include "dpu_hw_merge3d.h"
+@@ -41,6 +42,11 @@ static bool dpu_encoder_phys_vid_is_master(
+ 	return ret;
+ }
+ 
++extern unsigned int dp_dsc_htrim;
++static unsigned int dpu_dp_dsc_halfclk;
++module_param(dpu_dp_dsc_halfclk, uint, 0644);
++MODULE_PARM_DESC(dpu_dp_dsc_halfclk, "DP+DSC: INTF timing for the halved DP stream clock");
++
+ static void drm_mode_to_intf_timing_params(
+ 		const struct dpu_encoder_phys *phys_enc,
+ 		const struct drm_display_mode *mode,
+@@ -133,6 +139,22 @@ static void drm_mode_to_intf_timing_params(
+ 
+ 		/* horizontal timings stay at the wide bus halved values */
+ 		timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
++
++		/* INTF on half the clock, see dp_dsc_halfclk */
++		if (dpu_dp_dsc_halfclk) {
++			timing->width = timing->width >> 1;
++			timing->xres = timing->xres >> 1;
++			timing->h_back_porch = timing->h_back_porch >> 1;
++			timing->h_front_porch = timing->h_front_porch >> 1;
++			timing->hsync_pulse_width = timing->hsync_pulse_width >> 1;
++		}
++
++		/* shorter INTF active, see dp_dsc_htrim */
++		if (dp_dsc_htrim && timing->wide_bus_en &&
++		    timing->xres > DIV_ROUND_UP(timing->dce_bytes_per_line, 6) + dp_dsc_htrim + 16) {
++			timing->width -= dp_dsc_htrim;
++			timing->xres -= dp_dsc_htrim;
++		}
+ 	}
+ 
+ 	if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 020ec2266874..807dfe7eeea4 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -1728,6 +1728,29 @@ static unsigned int dp_dsc_order;
+ module_param(dp_dsc_order, uint, 0644);
+ MODULE_PARM_DESC(dp_dsc_order, "DSC enable order: 0 after video starts, 1 before");
+ 
++/*
++ * With DSC, run the DP stream clock (and the DPU INTF, see
++ * dpu_dp_dsc_halfclk) at half of the wide bus rate, since only half the data
++ * per line remains. dp_dsc_halfclk_dto: 0 DTO off, 1 DTO 1/1, 2 keep 1/2.
++ */
++static unsigned int dp_dsc_halfclk;
++module_param(dp_dsc_halfclk, uint, 0644);
++MODULE_PARM_DESC(dp_dsc_halfclk, "DSC: halve the DP stream clock (pair with dpu_dp_dsc_halfclk)");
++static unsigned int dp_dsc_halfclk_dto = 1;
++module_param(dp_dsc_halfclk_dto, uint, 0644);
++MODULE_PARM_DESC(dp_dsc_halfclk_dto, "DTO in halfclk mode: 0 off, 1 1/1, 2 1/2");
++
++/*
++ * With DSC only ~half of each wide bus line carries data, so the
++ * INTF active width can lose some clocks. dp_dsc_htrim removes that many
++ * clocks per line from the INTF (see dpu_encoder_phys_vid.c) and the DP
++ * stream clock drops by the same ratio, so the line time is unchanged. MSA
++ * still advertises the real mode. Lets 4K160 fit under the 675MHz MND cap.
++ */
++unsigned int dp_dsc_htrim;
++module_param(dp_dsc_htrim, uint, 0644);
++MODULE_PARM_DESC(dp_dsc_htrim, "DSC: wide bus clocks removed per line from INTF active, stream clock scaled");
++
+ #define DP_MAINLINK_FEC_BITS	(BIT(12) | BIT(22) | BIT(23) | BIT(24) | BIT(25))
+ 
+ static void msm_dp_ctrl_host_fec(struct msm_dp_ctrl_private *ctrl, bool enable)
+@@ -1881,7 +1904,17 @@ static void msm_dp_ctrl_dsc_setup(struct msm_dp_ctrl_private *ctrl,
+ 	reg |= bytes_in_slice << 16;
+ 	msm_dp_write_link(ctrl, REG_DP_COMPRESSION_MODE_CTRL, reg);
+ 
+-	msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
++	if (dp_dsc_halfclk) {
++		if (dp_dsc_halfclk_dto == 1) {
++			dto_n = 1; dto_d = 1;
++		}
++		if (dp_dsc_halfclk_dto == 0)
++			msm_dp_panel_clear_dsc_dto(panel);
++		else
++			msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
++	} else {
++		msm_dp_panel_config_dsc_dto(panel, pclk_per_line, dto_n, dto_d);
++	}
+ 	msm_dp_ctrl_dsc_write_pps(ctrl, panel);
+ 
+ 	drm_dbg_dp(ctrl->drm_dev, "dsc: comp_ctrl=0x%x dto=%u/%u count=%u eol=%u\n",
+@@ -2782,6 +2815,16 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+ 
+ 	if (msm_dp_ctrl->wide_bus_en || panel->msm_dp_mode.out_fmt_is_yuv_420)
+ 		pixel_rate >>= 1;
++	if (msm_dp_ctrl->wide_bus_en && panel->msm_dp_mode.out_fmt_is_yuv_420)
++		pixel_rate >>= 1;
++	if (panel->dsc_active && dp_dsc_halfclk)
++		pixel_rate >>= 1;
++	if (panel->dsc_active && dp_dsc_htrim && msm_dp_ctrl->wide_bus_en) {
++		u32 ht = panel->msm_dp_mode.drm_mode.htotal / 2;
++
++		if (dp_dsc_htrim < ht / 4)
++			pixel_rate = div_u64((u64)pixel_rate * (ht - dp_dsc_htrim), ht);
++	}
+ 
+ 	drm_dbg_dp(ctrl->drm_dev, "pixel_rate=%lu\n", pixel_rate);
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index e7f7ddd3930d..5e6684fd6a75 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -52,6 +52,27 @@ static unsigned int dp_dsc;
+ module_param(dp_dsc, uint, 0644);
+ MODULE_PARM_DESC(dp_dsc, "DSC over DP: 0 off, 1 when 8bpc does not fit, 2 always");
+ 
++/*
++ * Send modes at or above dp_force_420_khz as YCbCr 4:2:0 even if
++ * the EDID does not list them as 420 only. dp_420_widebus keeps the wide bus
++ * on top of 420 (4 pixels per stream clock).
++ */
++static unsigned int dp_force_420_khz;
++module_param(dp_force_420_khz, uint, 0644);
++MODULE_PARM_DESC(dp_force_420_khz, "send modes with clock >= this as YUV420 (0 = off)");
++unsigned int dp_420_widebus;
++module_param(dp_420_widebus, uint, 0644);
++MODULE_PARM_DESC(dp_420_widebus, "keep wide bus with YUV420");
++
++bool msm_dp_mode_is_420(const struct drm_display_info *info,
++			const struct drm_display_mode *mode)
++{
++	if (drm_mode_is_420_only(info, mode))
++		return true;
++	return dp_force_420_khz && mode->clock >= dp_force_420_khz &&
++	       mode->hdisplay >= 1920;
++}
++
+ static unsigned int dp_dsc_bpp = 12;
+ module_param(dp_dsc_bpp, uint, 0644);
+ MODULE_PARM_DESC(dp_dsc_bpp, "DSC target bits per pixel (12 or 8, 8bpc source)");
+@@ -725,7 +746,7 @@ static bool msm_dp_display_dsc_for_mode(struct msm_dp_display_private *dp,
+ 	if (dp_dsc_bpp != 8 && dp_dsc_bpp != 12)
+ 		return false;
+ 	if (!panel->connector ||
+-	    drm_mode_is_420_only(&panel->connector->display_info, mode))
++	    msm_dp_mode_is_420(&panel->connector->display_info, mode))
+ 		return false;
+ 	if (dp_dsc == 1 && (u64)mode->clock * 24 <= link_kbps)
+ 		return false;
+@@ -770,7 +791,7 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
+ 
+ 	/* populate wide_bus_support to different layers */
+ 	dp->ctrl->wide_bus_en =
+-		msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 ? false : dp->wide_bus_supported;
++		(msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 && !dp_420_widebus) ? false : dp->wide_bus_supported;
+ 	return 0;
+ }
+ 
+@@ -924,7 +945,7 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
+ 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+ 	link_info = &msm_dp_display->panel->link_info;
+ 
+-	is_yuv_420 = drm_mode_is_420_only(&dp->connector->display_info, mode);
++	is_yuv_420 = msm_dp_mode_is_420(&dp->connector->display_info, mode);
+ 
+ 	/*
+ 	 * YUV 420 is carried over DP by signalling the colorimetry through a
+@@ -937,6 +958,8 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
+ 
+ 	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
+ 		mode_pclk_khz /= 2;
++	if (is_yuv_420 && dp_420_widebus && msm_dp_display->wide_bus_supported)
++		mode_pclk_khz /= 2;
+ 
+ 	if (mode_pclk_khz > dp_max_pixel_clk_khz)
+ 		return MODE_CLOCK_HIGH;
+@@ -1531,7 +1554,7 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
+ 	if (dp->panel && dp->panel->dsc_active)
+ 		return true;
+ 
+-	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
++	return msm_dp_mode_is_420(&msm_dp_display->connector->display_info, mode);
+ }
+ 
+ bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
+@@ -1540,7 +1563,7 @@ bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
+ 
+ 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 
+-	if (dp->panel->msm_dp_mode.out_fmt_is_yuv_420)
++	if (dp->panel->msm_dp_mode.out_fmt_is_yuv_420 && !dp_420_widebus)
+ 		return false;
+ 
+ 	return dp->wide_bus_supported;
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+index 1d9cc80375e4..11f56f331378 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -6,6 +6,7 @@
+ #include "dp_panel.h"
+ #include <drm/display/drm_dsc_helper.h>
+ #include "dp_reg.h"
++#include "msm_drv.h"
+ #include "dp_utils.h"
+ 
+ #include <drm/drm_connector.h>
+@@ -813,7 +814,7 @@ int msm_dp_panel_init_panel_info(struct msm_dp_panel *msm_dp_panel,
+ 	msm_dp_panel->msm_dp_mode.h_active_low =
+ 		!!(adjusted_mode->flags & DRM_MODE_FLAG_NHSYNC);
+ 	msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 =
+-		drm_mode_is_420_only(&msm_dp_panel->connector->display_info, adjusted_mode) &&
++		msm_dp_mode_is_420(&msm_dp_panel->connector->display_info, adjusted_mode) &&
+ 		msm_dp_panel->vsc_sdp_supported;
+ 
+ 	drm_mode = &msm_dp_panel->msm_dp_mode.drm_mode;
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 34cf788531d4..059da0f576f1 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -358,6 +358,8 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
+ bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
+ 			       const struct drm_display_mode *mode);
+ bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
++bool msm_dp_mode_is_420(const struct drm_display_info *info,
++			const struct drm_display_mode *mode);
+ bool msm_dp_get_dsc_config(struct msm_dp *dp_display,
+ 			   const struct drm_display_mode *mode,
+ 			   struct drm_dsc_config *dsc);
+@@ -388,6 +390,12 @@ static inline bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
+ 	return false;
+ }
+ 
++static inline bool msm_dp_mode_is_420(const struct drm_display_info *info,
++				      const struct drm_display_mode *mode)
++{
++	return drm_mode_is_420_only(info, mode);
++}
++
+ static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
+ {
+ 	return false;

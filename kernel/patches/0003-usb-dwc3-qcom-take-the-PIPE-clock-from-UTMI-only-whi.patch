@@ -1,0 +1,247 @@
+From 6b541b80346ef167c6b44b4c29f5e6a387b1db43 Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:41:59 +0800
+Subject: [PATCH 03/29] usb: dwc3: qcom: take the PIPE clock from UTMI only
+ while the combo PHY has no USB3 lanes
+
+When DisplayPort takes all four lanes of the USB/DP combo PHY, the USB3
+PIPE clock goes away and the controller has to run its PIPE logic from
+the UTMI clock. Until now that choice was fixed in the device tree.
+
+The combo PHY now announces through a notifier
+(<linux/phy/qcom-qmp-combo-pipe.h>) when the PIPE clock goes away and
+comes back. It sends the notification before it powers the USB lanes
+down, so the controller can switch first. dwc3-qcom selects the UTMI
+clock only while there is no PIPE clock.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 35 ++++++++++++
+ drivers/usb/dwc3/dwc3-qcom-legacy.c       | 69 ++++++++++++++++++++++-
+ include/linux/phy/qcom-qmp-combo-pipe.h   | 24 ++++++++
+ 3 files changed, 127 insertions(+), 1 deletion(-)
+ create mode 100644 include/linux/phy/qcom-qmp-combo-pipe.h
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index c14e2b7f8b3c..13fbba2d6a03 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -15,6 +15,7 @@
+ #include <linux/of_address.h>
+ #include <linux/of_graph.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/qcom-qmp-combo-pipe.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+@@ -4781,6 +4782,33 @@ static int qmp_combo_register_clocks(struct qmp_combo *qmp, struct device_node *
+ 	return devm_add_action_or_reset(qmp->dev, phy_clk_release_provider, dp_np);
+ }
+ 
++static BLOCKING_NOTIFIER_HEAD(qmp_combo_pipe_nh);
++static bool qmp_combo_pipe_ok = true;
++
++static void qmp_combo_pipe_set(bool ok)
++{
++	if (qmp_combo_pipe_ok == ok)
++		return;
++	qmp_combo_pipe_ok = ok;
++	blocking_notifier_call_chain(&qmp_combo_pipe_nh, ok, NULL);
++}
++
++int qmp_combo_pipe_clk_register(struct notifier_block *nb)
++{
++	int ret = blocking_notifier_chain_register(&qmp_combo_pipe_nh, nb);
++
++	if (!ret)
++		nb->notifier_call(nb, qmp_combo_pipe_ok, NULL);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qmp_combo_pipe_clk_register);
++
++void qmp_combo_pipe_clk_unregister(struct notifier_block *nb)
++{
++	blocking_notifier_chain_unregister(&qmp_combo_pipe_nh, nb);
++}
++EXPORT_SYMBOL_GPL(qmp_combo_pipe_clk_unregister);
++
+ static void qmp_combo_reinit_locked(struct qmp_combo *qmp)
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+@@ -4879,6 +4907,10 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 
+ 	qmp->qmpphy_mode = new_mode;
+ 
++	/* The PIPE clock goes away with the USB lanes: switch the controller first */
++	if (new_mode == QMPPHY_MODE_DP_ONLY)
++		qmp_combo_pipe_set(false);
++
+ 	if (qmp->init_count) {
+ 		if (qmp->usb_init_count)
+ 			qmp_combo_usb_power_off(qmp->usb_phy);
+@@ -4908,6 +4940,9 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 		}
+ 	}
+ 
++	if (new_mode != QMPPHY_MODE_DP_ONLY)
++		qmp_combo_pipe_set(true);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index d3fad0fcfdac..811aa71d8f25 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -16,6 +16,7 @@
+ #include <linux/interconnect.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/phy/qcom-qmp-combo-pipe.h>
+ #include <linux/phy/phy.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+@@ -88,10 +89,17 @@ struct dwc3_qcom {
+ 	enum usb_dr_mode	mode;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
++	struct notifier_block	pipe_nb;
++	struct mutex		pipe_lock;
++	bool			pipe_dynamic;
++	bool			pipe_utmi_wanted;
++	bool			pipe_utmi_set;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ };
+ 
++static void dwc3_qcom_apply_pipe_clk(struct dwc3_qcom *qcom);
++
+ static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
+ {
+ 	u32 reg;
+@@ -491,6 +499,8 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ 	}
+ 
+ 	qcom->is_suspended = false;
++	if (qcom->pipe_dynamic)
++		dwc3_qcom_apply_pipe_clk(qcom);
+ 
+ 	return 0;
+ }
+@@ -531,6 +541,47 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ 			  PIPE_UTMI_CLK_DIS);
+ }
+ 
++static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom)
++{
++	/* Back to the PIPE clock from the PHY */
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++}
++
++/* Follow the PHY: UTMI is the PIPE clock only while the USB3 lanes are off */
++static void dwc3_qcom_apply_pipe_clk(struct dwc3_qcom *qcom)
++{
++	mutex_lock(&qcom->pipe_lock);
++	if (!qcom->is_suspended && qcom->pipe_utmi_wanted != qcom->pipe_utmi_set) {
++		if (qcom->pipe_utmi_wanted)
++			dwc3_qcom_select_utmi_clk(qcom);
++		else
++			dwc3_qcom_select_pipe_clk(qcom);
++		qcom->pipe_utmi_set = qcom->pipe_utmi_wanted;
++		dev_info(qcom->dev, "PIPE clock from %s\n", qcom->pipe_utmi_set ? "UTMI" : "PHY");
++	}
++	mutex_unlock(&qcom->pipe_lock);
++}
++
++static int dwc3_qcom_pipe_notifier(struct notifier_block *nb, unsigned long pipe_ok, void *data)
++{
++	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, pipe_nb);
++
++	qcom->pipe_utmi_wanted = !pipe_ok;
++	dwc3_qcom_apply_pipe_clk(qcom);
++	return NOTIFY_OK;
++}
++
+ static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
+ 				 const char *name)
+ {
+@@ -790,7 +841,14 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	 */
+ 	ignore_pipe_clk = device_property_read_bool(dev,
+ 				"qcom,select-utmi-as-pipe-clk");
+-	if (ignore_pipe_clk)
++	mutex_init(&qcom->pipe_lock);
++	/*
++	 * Here the PHY is a Type-C combo PHY whose PIPE clock stops when a
++	 * 4-lane DP monitor takes the USB3 lanes. UTMI is only used as the
++	 * PIPE clock while that is the case, see qmp_combo_pipe_clk_register().
++	 */
++	qcom->pipe_dynamic = ignore_pipe_clk && IS_REACHABLE(CONFIG_PHY_QCOM_QMP_COMBO);
++	if (ignore_pipe_clk && !qcom->pipe_dynamic)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+ 	ret = dwc3_qcom_of_register_core(pdev);
+@@ -823,6 +881,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_forbid(dev);
+ 
++	if (qcom->pipe_dynamic) {
++		qcom->pipe_nb.notifier_call = dwc3_qcom_pipe_notifier;
++		ret = qmp_combo_pipe_clk_register(&qcom->pipe_nb);
++		if (ret)
++			dev_warn(dev, "PIPE clock notifier failed: %d\n", ret);
++	}
++
+ 	return 0;
+ 
+ interconnect_exit:
+@@ -847,6 +912,8 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	int i;
+ 
++	if (qcom->pipe_dynamic)
++		qmp_combo_pipe_clk_unregister(&qcom->pipe_nb);
+ 	of_platform_depopulate(&pdev->dev);
+ 	platform_device_put(qcom->dwc3);
+ 
+diff --git a/include/linux/phy/qcom-qmp-combo-pipe.h b/include/linux/phy/qcom-qmp-combo-pipe.h
+new file mode 100644
+index 000000000000..0d044ad8bda0
+--- /dev/null
++++ b/include/linux/phy/qcom-qmp-combo-pipe.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __PHY_QCOM_QMP_COMBO_PIPE_H
++#define __PHY_QCOM_QMP_COMBO_PIPE_H
++
++#include <linux/errno.h>
++
++struct notifier_block;
++
++/*
++ * The USB3 PIPE clock of a QMP combo PHY only runs while the lanes are in
++ * USB3 mode. With a 4-lane DP monitor attached the clock is gone, and the
++ * DWC3 wrapper has to take its PIPE clock from UTMI for the controller to
++ * keep working. The notifier is called with 1 when the PIPE clock is
++ * available and 0 when it is not. Registering replays the current state.
++ */
++#if IS_REACHABLE(CONFIG_PHY_QCOM_QMP_COMBO)
++int qmp_combo_pipe_clk_register(struct notifier_block *nb);
++void qmp_combo_pipe_clk_unregister(struct notifier_block *nb);
++#else
++static inline int qmp_combo_pipe_clk_register(struct notifier_block *nb) { return -ENODEV; }
++static inline void qmp_combo_pipe_clk_unregister(struct notifier_block *nb) { }
++#endif
++
++#endif

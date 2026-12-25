@@ -1,0 +1,30 @@
+From f45882f150bfb581df21539ae97d17c5aaa72f1b Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:01 +0800
+Subject: [PATCH 08/29] clk: qcom: dispcc-sm8250: add MDP clock steps at 552,
+ 690 and 920 MHz
+
+Add 552, 690 and 920 MHz from PLL0 (1380 MHz divided by 2.5, 2 and 1.5).
+The DPU selects them up to the ceiling set by msm.dpu_core_clk_cap; the
+default ceiling is 460 MHz.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/clk/qcom/dispcc-sm8250.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/clk/qcom/dispcc-sm8250.c b/drivers/clk/qcom/dispcc-sm8250.c
+index fdc07323f298..0db771bd54d4 100644
+--- a/drivers/clk/qcom/dispcc-sm8250.c
++++ b/drivers/clk/qcom/dispcc-sm8250.c
+@@ -550,6 +550,10 @@ static const struct freq_tbl ftbl_disp_cc_mdss_mdp_clk_src[] = {
+ 	F(300000000, P_DISP_CC_PLL1_OUT_MAIN, 2, 0, 0),
+ 	F(345000000, P_DISP_CC_PLL0_OUT_MAIN, 4, 0, 0),
+ 	F(460000000, P_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	/* higher steps, selected through msm.dpu_core_clk_cap */
++	F(552000000, P_DISP_CC_PLL0_OUT_MAIN, 2.5, 0, 0),
++	F(690000000, P_DISP_CC_PLL0_OUT_MAIN, 2, 0, 0),
++	F(920000000, P_DISP_CC_PLL0_OUT_MAIN, 1.5, 0, 0),
+ 	{ }
+ };
+ 

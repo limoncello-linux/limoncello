@@ -1,0 +1,35 @@
+Description: v4l2_context: request cached capture buffers
+ Ask for V4L2_MEMORY_FLAG_NON_COHERENT on the capture queue. On
+ non-coherent devices (e.g. Qualcomm Venus) cached buffers let the CPU
+ read decoded frames at cache speed. Drivers without cache hint support
+ clear the flag.
+Author: delims <delims@qq.com>
+Forwarded: not-needed
+
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -729,12 +729,24 @@
+     req.count = ctx->num_buffers;
+     req.memory = V4L2_MEMORY_MMAP;
+     req.type = ctx->type;
++#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
++    /* Decoded frames are read by the CPU (hwaccel-less output), so ask for
++     * cached buffers. Drivers without cache hint support clear the flag. */
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type))
++        req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
++#endif
+     ret = ioctl(s->fd, VIDIOC_REQBUFS, &req);
+     if (ret < 0) {
+         av_log(logger(ctx), AV_LOG_ERROR, "%s VIDIOC_REQBUFS failed: %s\n", ctx->name, strerror(errno));
+         return AVERROR(errno);
+     }
+ 
++#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type))
++        av_log(logger(ctx), AV_LOG_VERBOSE, "%s: %s buffers\n", ctx->name,
++               (req.flags & V4L2_MEMORY_FLAG_NON_COHERENT) ? "cached" : "uncached");
++#endif
++
+     ctx->num_buffers = req.count;
+     ctx->buffers = av_mallocz(ctx->num_buffers * sizeof(V4L2Buffer));
+     if (!ctx->buffers) {

@@ -1,0 +1,175 @@
+From 4e353d417ba1a2a1ed76017afb3b1996bd9cb0e5 Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:02 +0800
+Subject: [PATCH 12/29] drm/msm: optional DPU core clock steps, extra DP
+ refresh rates and mode limits
+
+New module parameters. All of them keep the previous behaviour by
+default:
+
+- msm.dpu_core_clk_cap: highest DPU core clock in Hz. 0 uses the OPP
+  table maximum. The default is 460 MHz; the higher steps are selected
+  when this is raised.
+- msm.dp_extra_refresh: extra refresh rates for the largest DP mode,
+  made from the sink's shortest-blanking timing with a lower pixel
+  clock (e.g. 100,120).
+- msm.dp_max_pixel_clk_khz: DP pixel clock limit after wide bus halving
+  (default 675000).
+- msm.dpu_mode_clk_margin: percent above the maximum core clock allowed
+  when validating modes (default 0).
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c |  7 ++-
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c  | 15 ++++++
+ drivers/gpu/drm/msm/dp/dp_display.c      | 58 +++++++++++++++++++++++-
+ 3 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 42d0a529b4d5..603b52c3ba1d 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1596,6 +1596,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 	return 0;
+ }
+ 
++static unsigned int dpu_mode_clk_margin;
++module_param(dpu_mode_clk_margin, uint, 0644);
++MODULE_PARM_DESC(dpu_mode_clk_margin, "percent over max_core_clk_rate allowed when validating modes (default 0)");
++
+ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
+ 						const struct drm_display_mode *mode)
+ {
+@@ -1619,7 +1623,8 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
+ 	 * The given mode, adjusted for the perf clock factor, should not exceed
+ 	 * the max core clock rate
+ 	 */
+-	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
++	if (div_u64(dpu_kms->perf.max_core_clk_rate * (100 + dpu_mode_clk_margin), 100) <
++	    adjusted_mode_clk * 1000)
+ 		return MODE_CLOCK_HIGH;
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index da3556eb6ecc..db51c500292a 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -55,6 +55,17 @@
+ bool dpu_use_virtual_planes = true;
+ module_param(dpu_use_virtual_planes, bool, 0);
+ 
++/*
++ * Highest DPU core clock used at probe and as perf.max_core_clk_rate.
++ * The default is 460 MHz on SM8250, even when the
++ * OPP table lists higher steps. 0 = no cap.
++ * The limit can also be raised at runtime through debugfs
++ * .../core_perf/max_core_clk_rate.
++ */
++static unsigned long dpu_core_clk_cap = 460000000;
++module_param(dpu_core_clk_cap, ulong, 0444);
++MODULE_PARM_DESC(dpu_core_clk_cap, "max DPU core clock in Hz (0 = OPP table max)");
++
+ static int dpu_kms_hw_init(struct msm_kms *kms);
+ static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
+ 
+@@ -1232,6 +1243,8 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
+ 		DPU_DEBUG("max core clk rate not determined, using default\n");
+ 		max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;
+ 	}
++	if (dpu_core_clk_cap && max_core_clk_rate > dpu_core_clk_cap)
++		max_core_clk_rate = dpu_core_clk_cap;
+ 
+ 	rc = dpu_core_perf_init(&dpu_kms->perf, dpu_kms->catalog->perf, max_core_clk_rate);
+ 	if (rc) {
+@@ -1301,6 +1314,8 @@ static int dpu_kms_init(struct drm_device *ddev)
+ 	int ret = 0;
+ 	unsigned long max_freq = ULONG_MAX;
+ 
++	if (dpu_core_clk_cap)
++		max_freq = dpu_core_clk_cap;
+ 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+ 	if (!IS_ERR(opp))
+ 		dev_pm_opp_put(opp);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 40cebfc574c8..6ba52fc13c74 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -32,6 +32,60 @@ static bool psr_enabled = false;
+ module_param(psr_enabled, bool, 0);
+ MODULE_PARM_DESC(psr_enabled, "enable PSR for eDP and DP displays");
+ 
++/*
++ * Comma separated list of extra refresh rates (Hz) to offer for the sink's
++ * largest mode. Each one keeps the blanking of the fastest EDID timing at
++ * that size and only lowers the pixel clock, which a VRR monitor accepts
++ * inside its range. Empty = off. Takes effect on the next probe.
++ */
++/* DP controller pixel clock limit (after the wide bus halving), kHz. */
++static unsigned int dp_max_pixel_clk_khz = DP_MAX_PIXEL_CLK_KHZ;
++module_param(dp_max_pixel_clk_khz, uint, 0644);
++MODULE_PARM_DESC(dp_max_pixel_clk_khz, "DP pixel clock limit in kHz after wide bus halving (default 675000)");
++
++static char *dp_extra_refresh = "";
++module_param(dp_extra_refresh, charp, 0644);
++MODULE_PARM_DESC(dp_extra_refresh, "extra refresh rates for the largest DP mode, e.g. 100,120");
++
++static void msm_dp_add_extra_refresh_modes(struct drm_connector *connector)
++{
++	struct drm_display_mode *m, *best = NULL;
++	char buf[64], *p, *tok;
++	int count = 0;
++
++	if (!dp_extra_refresh || !*dp_extra_refresh)
++		return;
++
++	list_for_each_entry(m, &connector->probed_modes, head) {
++		if (!best || m->hdisplay * m->vdisplay > best->hdisplay * best->vdisplay ||
++		    (m->hdisplay == best->hdisplay && m->vdisplay == best->vdisplay &&
++		     drm_mode_vrefresh(m) > drm_mode_vrefresh(best)))
++			best = m;
++	}
++	if (!best)
++		return;
++
++	strscpy(buf, dp_extra_refresh, sizeof(buf));
++	p = buf;
++	while ((tok = strsep(&p, ",")) && count < 8) {
++		struct drm_display_mode *nm;
++		unsigned int hz;
++
++		if (kstrtouint(tok, 10, &hz) || hz < 24 || hz >= drm_mode_vrefresh(best))
++			continue;
++		nm = drm_mode_duplicate(connector->dev, best);
++		if (!nm)
++			break;
++		nm->clock = DIV_ROUND_CLOSEST_ULL((u64)nm->htotal * nm->vtotal * hz, 1000);
++		nm->type = DRM_MODE_TYPE_DRIVER;
++		drm_mode_set_name(nm);
++		drm_mode_probed_add(connector, nm);
++		count++;
++		drm_dbg_dp(connector->dev, "extra mode %ux%u@%u clock %d\n",
++			   nm->hdisplay, nm->vdisplay, hz, nm->clock);
++	}
++}
++
+ #define HPD_STRING_SIZE 30
+ 
+ enum {
+@@ -787,7 +841,7 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
+ 	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
+ 		mode_pclk_khz /= 2;
+ 
+-	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
++	if (mode_pclk_khz > dp_max_pixel_clk_khz)
+ 		return MODE_CLOCK_HIGH;
+ 
+ 	mode_bpp = dp->connector->display_info.bpc * num_components;
+@@ -822,6 +876,8 @@ int msm_dp_display_get_modes(struct msm_dp *dp)
+ 	connector = msm_dp_display->panel->connector;
+ 
+ 	count = drm_edid_connector_add_modes(connector);
++	if (count && !dp->is_edp)
++		msm_dp_add_extra_refresh_modes(connector);
+ 	if (count || dp->is_edp)
+ 		return count;
+ 

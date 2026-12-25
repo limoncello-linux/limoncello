@@ -1,0 +1,41 @@
+From 10e7b182a3cbee1f5265feeb61c3636bb3b074ad Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:09 +0800
+Subject: [PATCH 27/29] arm64: dts: qcom: sm8250: add DPU OPPs at 552, 690 and
+ 920 MHz
+
+Add 552, 690 and 920 MHz to the MDP OPP table, matching the new dispcc
+rates. The default ceiling set by msm.dpu_core_clk_cap stays at 460 MHz.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ arch/arm64/boot/dts/qcom/sm8250.dtsi | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index 6c4c177b9f44..df3a7a66f857 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -4785,6 +4785,22 @@ opp-460000000 {
+ 						opp-hz = /bits/ 64 <460000000>;
+ 						required-opps = <&rpmhpd_opp_nom>;
+ 					};
++
++					/* higher steps, selected through msm.dpu_core_clk_cap */
++					opp-552000000 {
++						opp-hz = /bits/ 64 <552000000>;
++						required-opps = <&rpmhpd_opp_turbo>;
++					};
++
++					opp-690000000 {
++						opp-hz = /bits/ 64 <690000000>;
++						required-opps = <&rpmhpd_opp_turbo_l1>;
++					};
++
++					opp-920000000 {
++						opp-hz = /bits/ 64 <920000000>;
++						required-opps = <&rpmhpd_opp_turbo_l1>;
++					};
+ 				};
+ 			};
+ 

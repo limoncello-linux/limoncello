@@ -1,0 +1,27 @@
+From 7de322778dde8ab08f81dea3dc088de86079bde6 Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:08 +0800
+Subject: [PATCH 23/29] media: venus: allow cache hints on the capture queue
+
+Set allow_cache_hints so user space can ask for non-coherent (cached)
+capture buffers with V4L2_MEMORY_FLAG_NON_COHERENT. CPU reads of decoded
+frames then run at cache speed: with ffmpeg copying every decoded 1080p
+P010 frame, the CPU time drops by about 70 %.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/media/platform/qcom/venus/vdec.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 6a43ea191da1..9570192036bd 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1671,6 +1671,7 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	dst_vq->drv_priv = inst;
+ 	dst_vq->buf_struct_size = sizeof(struct venus_buffer);
+ 	dst_vq->allow_zero_bytesused = 1;
++	dst_vq->allow_cache_hints = 1;
+ 	dst_vq->min_queued_buffers = 0;
+ 	dst_vq->dev = inst->core->dev;
+ 	dst_vq->lock = &inst->ctx_q_lock;

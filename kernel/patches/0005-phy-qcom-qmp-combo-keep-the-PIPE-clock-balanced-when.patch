@@ -1,0 +1,38 @@
+From 9a188cc8fd97b093bc4060a0f4e0e4a976a3c4bb Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:00 +0800
+Subject: [PATCH 05/29] phy: qcom-qmp-combo: keep the PIPE clock balanced when
+ USB init fails
+
+com_init() and com_exit() enable and disable the PIPE clock. The error
+path of the USB power-on no longer disables it a second time, which
+keeps the clock balanced.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 41ba168cede9..773a8fa79937 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4279,16 +4279,12 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 	ret = readl_poll_timeout(status, val, !(val & PHYSTATUS), 200,
+ 			PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret) {
++		/* the PIPE clock is enabled and disabled by com_init()/com_exit() */
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
+-		goto err_disable_pipe_clk;
++		return ret;
+ 	}
+ 
+ 	return 0;
+-
+-err_disable_pipe_clk:
+-	clk_disable_unprepare(qmp->pipe_clk);
+-
+-	return ret;
+ }
+ 
+ static int qmp_combo_usb_power_off(struct phy *phy)

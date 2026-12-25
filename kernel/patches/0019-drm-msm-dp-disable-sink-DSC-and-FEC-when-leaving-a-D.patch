@@ -1,0 +1,117 @@
+From eaf2044a7f0fac2a067a545bb876493600784e55 Mon Sep 17 00:00:00 2001
+From: delims <delims@qq.com>
+Date: Fri, 25 Dec 2026 22:42:06 +0800
+Subject: [PATCH 19/29] drm/msm/dp: disable sink DSC and FEC when leaving a DSC
+ mode
+
+Return the sink and the DP controller to the uncompressed state when
+leaving a DSC mode. The next uncompressed 30 bpp mode starts with:
+- all FEC bits cleared on disable, including the sequencing and boundary
+  bits a DSC mode sets.
+- the sink's DSC enable cleared before link training; DSC modes set it
+  again after the video starts.
+- the p0 (DTO) registers untouched in off_link, because the stream clock
+  is already off.
+- the sink receiver in D3 when a DSC stream goes down and woken before
+  the next training, so the SKG/KTC monitor starts the next uncompressed
+  mode of the same size with DSC off.
+
+Signed-off-by: delims <delims@qq.com>
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c    | 22 +++++++++++++++++++++-
+ drivers/gpu/drm/msm/dp/dp_display.c | 18 ++++++++++++++++++
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 54633d72d783..a0e7eaf6861f 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -1757,10 +1757,15 @@ static void msm_dp_ctrl_host_fec(struct msm_dp_ctrl_private *ctrl, bool enable)
+ {
+ 	u32 reg = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+ 
++	/*
++	 * Clear all of the FEC related bits on disable, including the
++	 * sequencing and boundary bits a DSC mode sets, so the next
++	 * uncompressed 30 bpp mode starts from a clean state.
++	 */
+ 	if (enable)
+ 		reg |= DP_MAINLINK_FEC_BITS;
+ 	else
+-		reg &= ~BIT(12);
++		reg &= ~DP_MAINLINK_FEC_BITS;
+ 	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, reg);
+ 	wmb();
+ }
+@@ -1931,6 +1936,13 @@ static int msm_dp_ctrl_setup_main_link(struct msm_dp_ctrl_private *ctrl,
+ 
+ 	/* FEC has to be armed on the sink before link training */
+ 	msm_dp_ctrl_host_fec(ctrl, false);
++	/*
++	 * Take the sink out of DSC before training; DSC modes turn it back on
++	 * after the video starts, so an uncompressed stream always starts with
++	 * DSC off.
++	 */
++	if (panel->dsc_dpcd[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED)
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
+ 	if (panel->fec_cap & DP_FEC_CAPABLE)
+ 		drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION,
+ 				   panel->dsc_active ? DP_FEC_READY : 0);
+@@ -2922,6 +2934,14 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 	phy = ctrl->phy;
+ 
++	if (panel->dsc_active) {
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
++		if (panel->fec_cap & DP_FEC_CAPABLE)
++			drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION, 0);
++		/* p0 (DTO) is clocked by the stream clock, already off here */
++		msm_dp_ctrl_host_fec(ctrl, false);
++	}
++
+ 	msm_dp_panel_disable_vsc_sdp(panel);
+ 
+ 	msm_dp_ctrl_mainlink_disable(ctrl);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 1a83e24a8064..04f5db8e73ad 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -245,6 +245,8 @@ struct msm_dp_display_private {
+ 	/* state variables */
+ 	bool core_initialized;
+ 	bool phy_initialized;
++	/* sink put in D3 when a DSC stream went down, wake it before training */
++	bool sink_d3_after_dsc;
+ 	bool audio_supported;
+ 
+ 	struct mutex plugged_lock;
+@@ -881,6 +883,12 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ 		force_link_train = true;
+ 	}
+ 
++	if (dp->sink_d3_after_dsc) {
++		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
++		usleep_range(2000, 3000);
++		dp->sink_d3_after_dsc = false;
++	}
++
+ 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
+ 	if (rc) {
+ 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
+@@ -965,6 +973,16 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
+ 	if (dp->link->sink_count == 0)
+ 		msm_dp_link_psm_config(dp->link, &msm_dp_panel->link_info, true);
+ 
++	/*
++	 * Leaving a DSC stream: power cycle the sink receiver so the next
++	 * uncompressed mode of the same size starts with DSC off. D3 now, D0
++	 * again in prepare_link().
++	 */
++	if (dp->link->sink_count && msm_dp_panel->dsc_active) {
++		msm_dp_link_psm_config(dp->link, &msm_dp_panel->link_info, true);
++		dp->sink_d3_after_dsc = true;
++	}
++
+ 	msm_dp_ctrl_off_link(dp->ctrl, msm_dp_panel);
+ 
+ 	if (dp->link->sink_count == 0)

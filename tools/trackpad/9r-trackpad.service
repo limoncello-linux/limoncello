@@ -1,0 +1,12 @@
+[Unit]
+Description=Phone touchscreen as trackpad
+After=systemd-udevd.service
+
+[Service]
+ExecStartPre=/sbin/modprobe uinput
+ExecStart=/usr/local/sbin/9r-trackpad
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

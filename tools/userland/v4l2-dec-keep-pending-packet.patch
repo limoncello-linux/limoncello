@@ -1,0 +1,54 @@
+Description: v4l2_m2m_dec: keep a pending packet while capture is not ready
+ Before the driver has parsed the stream headers, VIDIOC_G_FMT on the
+ capture queue fails and v4l2_try_start() returns an error. When the
+ output queue was full (enqueue returned EAGAIN), buf_pkt still holds a
+ packet. Keep it, wait (bounded, ~5 s) for the source change event, then
+ continue into the normal blocking dequeue, so decoding faster than real
+ time with Qualcomm Venus loses no frame. Returning early is not an
+ option: the generic decode layer would refuse the next packet with
+ EAGAIN.
+Author: delims <delims@qq.com>
+Forwarded: not-needed
+
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -23,6 +23,7 @@
+ 
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
++#include <poll.h>
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
+@@ -182,9 +183,29 @@
+         ret = v4l2_try_start(avctx);
+         if (ret) {
+             /* cant recover */
+-            if (ret != AVERROR(ENOMEM))
++            if (ret == AVERROR(ENOMEM))
++                goto fail;
++            /*
++             * The capture queue cannot start yet, typically because the
++             * driver has not parsed the stream headers (VIDIOC_G_FMT fails).
++             * If buf_pkt still holds a packet, it did not fit in the output
++             * queue and was never sent to the driver. Dropping it loses
++             * frames; returning without consuming it leaves the generic
++             * decode layer unable to accept the next packet. So wait for the
++             * source change event and retry, bounded to about 5 seconds.
++             */
++            for (int i = 0; ret && ret != AVERROR(ENOMEM) && s->buf_pkt.size && i < 50; i++) {
++                struct pollfd pfd = { .fd = s->fd, .events = POLLPRI };
++                poll(&pfd, 1, 100);
++                ret = v4l2_try_start(avctx);
++            }
++            if (ret == AVERROR(ENOMEM))
++                goto fail;
++            if (ret) {
++                /* previous behaviour: give up on this packet */
+                 ret = 0;
+-            goto fail;
++                goto fail;
++            }
+         }
+     }
+ 

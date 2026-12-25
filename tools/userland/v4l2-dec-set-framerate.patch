@@ -1,0 +1,33 @@
+Description: v4l2_m2m_dec: pass the stream frame rate to the driver
+ VIDIOC_S_PARM on the OUTPUT queue gives the driver the frame rate, so
+ Venus sizes the load of each session for the real stream, for example
+ 23.976 fps, instead of the 30 fps default.
+Author: delims <delims@qq.com>
+Forwarded: not-needed
+
+--- a/libavcodec/v4l2_m2m_dec.c	2026-12-14 18:23:10.148789257 +0800
++++ b/libavcodec/v4l2_m2m_dec.c	2026-12-14 18:23:10.151288048 +0800
+@@ -130,6 +130,23 @@
+         av_log(s->avctx, AV_LOG_WARNING,
+                "the v4l2 driver does not support end of stream VIDIOC_SUBSCRIBE_EVENT\n");
+ 
++    /* Tell the driver the frame rate, if known. Drivers use it for clock
++     * and load decisions. */
++    if (s->avctx->framerate.num > 0 && s->avctx->framerate.den > 0) {
++        struct v4l2_streamparm parm = { .type = output->type };
++
++        parm.parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++        parm.parm.output.timeperframe.numerator   = s->avctx->framerate.den;
++        parm.parm.output.timeperframe.denominator = s->avctx->framerate.num;
++        if (ioctl(s->fd, VIDIOC_S_PARM, &parm) < 0)
++            av_log(s->avctx, AV_LOG_VERBOSE, "VIDIOC_S_PARM failed: %s\n",
++                   av_err2str(AVERROR(errno)));
++        else
++            av_log(s->avctx, AV_LOG_VERBOSE, "frame rate set to %d/%d\n",
++                   parm.parm.output.timeperframe.denominator,
++                   parm.parm.output.timeperframe.numerator);
++    }
++
+     return 0;
+ }
+ 
